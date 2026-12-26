@@ -5,7 +5,7 @@ security-watch: twice-daily security digest for a fixed software inventory.
 It never touches your code. It reads inventory.yml and public sources only:
   OSV.dev ........ per-package, per-version advisories (npm, PyPI)
   CISA KEV ....... vulnerabilities exploited in the wild
-  NVD ............ severity data and CVEs for tools (Docker, Node.js, ...)
+  NVD ............ severity data and CVEs for tools (MySQL, Redis, Caddy, ...)
   EPSS (FIRST) ... exploit-likelihood score
   cve.now ........ JSON Feed of freshly published CVEs (early warning)
   News RSS ....... optional extra feeds (off by default; see news_feeds in inventory.yml)
@@ -674,9 +674,14 @@ def nvd_tool_cves(tool, start, end):
         params = {"virtualMatchString": f"cpe:2.3:a:{vp}" + ":*" * 8,
                   "lastModStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
                   "lastModEndDate": end.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
-                  "resultsPerPage": 200}
-        for v in nvd_get(params).get("vulnerabilities", []):
-            out.append(nvd_parse(v["cve"]))
+                  "resultsPerPage": 200, "startIndex": 0}
+        while True:                       # follow paging: Oracle updates MySQL CVEs in large batches
+            d = nvd_get(params)
+            page = d.get("vulnerabilities", [])
+            out += [nvd_parse(v["cve"]) for v in page]
+            params["startIndex"] += len(page)
+            if not page or params["startIndex"] >= int(d.get("totalResults") or 0):
+                break
     return out
 
 
@@ -893,18 +898,36 @@ def collect_news(parsed, matchers, ns, today, min_score, announced, skip=(), sco
     return added
 
 
-def render_news(it, n=None):
+def service_hits(inv, title):
+    """Names of vendor services (inventory `services`) whose keywords appear in an advisory title."""
+    out = []
+    for s in (inv or {}).get("services") or []:
+        if isinstance(s, dict) and s.get("name") and any(
+                re.search(r"(?<![\w/-])" + re.escape(str(k)) + r"(?![\w/-])", title or "", re.I)
+                for k in s.get("keywords") or []):
+            out.append(str(s["name"]))
+    return out
+
+
+def render_news(it, n=None, vendors=()):
     score = it["score"]
     emoji, label = ("🔴", "Critical") if score >= 9 else ("🟠", "High")
     head = it["title"].split(":")[0].strip()
     tech = head if ":" in it["title"] and len(head) <= 70 else it["title"][:80]
+    relevance = "📰🚫 News → Not in your inventory (no match found, for awareness only)"
+    action = "No action needed for your stack. Keep an eye on it if you adopt or use this software."
+    if vendors:
+        who = ", ".join(vendors)
+        relevance = f"👀 Names a vendor you use ({who}). It may concern a different product from that vendor."
+        action = (f"Check whether this affects how you use {who}. If the vendor hosts it, look for their "
+                  "advisory; if you run the named software yourself, check your version.")
     return "\n".join([
         f"*{n}.* CVE: {it['cve']}" if n else f"• CVE: {it['cve']}",
         f"• Severity: {emoji} {label} (CVSS {score})",
         f"• Affected technology: {esc(tech)}",
         f"• Potential impact: {esc(short_text(it['title'] + '. ' + it['text'], 280))}",
-        "• Relevance: 📰🚫 News → Not in your inventory (no match found, for awareness only)",
-        "• Recommended action: No action needed for your stack. Keep an eye on it if you adopt or use this software.",
+        f"• Relevance: {esc(relevance)}",
+        f"• Recommended action: {esc(action)}",
         f"• Source: <{it['url']}> · <https://nvd.nist.gov/vuln/detail/{it['cve']}>",
         SEP,
     ])
@@ -937,13 +960,16 @@ def run_news(args, inv, st, tz, state, webhook):
     stamp = NOW.astimezone(tz).strftime("%a %d %b %Y · %I:%M %p") + " Lagos"
     if items:
         head = (f"📰🚫 *NEWS → Not in your inventory* · {stamp}\n"
-                f"{len(items)} CVE(s) rated {min_score:g}+ on cve.now. For awareness only: none matched your stack.")
+                f"{len(items)} CVE(s) rated {min_score:g}+ on cve.now. For awareness only: none matched your scanned software.")
         if overflow:
             head += (f"\nShowing the top {len(items)} of {len(items) + len(overflow)} by CVSS; "
                      f"{len(overflow)} more are queued for the next run.")
         blocks = [head]
+        named = [i["cve"] for i in items if service_hits(inv, i["title"])]
+        if named:
+            blocks[0] += f"\n👀 {len(named)} name a vendor you use: {', '.join(named)}"
         for n, it in enumerate(items, 1):
-            blocks.append(render_news(it, n) if n <= max_detail else
+            blocks.append(render_news(it, n, service_hits(inv, it["title"])) if n <= max_detail else
                           f"*{n}.* {it['cve']} · CVSS {it['score']} · {esc(it['title'][:80])} · <{it['url']}>")
     else:
         blocks = [f"📰🚫 *NEWS → Not in your inventory* · {stamp}\n✅ No new CVEs rated {min_score:g}+ outside your inventory."]
@@ -1806,6 +1832,9 @@ def main(argv=None):
         notes = []
         if inv.get("unversioned"):
             notes.append("No version given, not scanned: " + ", ".join(inv["unversioned"]))
+        services = [str(s["name"]) for s in (inv.get("services") or []) if isinstance(s, dict) and s.get("name")]
+        if services:
+            notes.append("Vendor services, not scanned (follow the vendor's own security notices): " + esc(", ".join(services)))
         if unresolved:
             notes.append("Version spec too complex to resolve: " + ", ".join(unresolved[:15]))
         if notes:
